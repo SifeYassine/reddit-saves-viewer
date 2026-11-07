@@ -1,6 +1,17 @@
-// Fetches post data by id from the Arctic Shift archive, many posts per request.
+// Fetches post data by id: first from the Arctic Shift archive, many posts per request,
+// then from Reddit, one post per request, for any the archive lacks.
 import { http } from "./http.js";
 import { sleep } from "./utils.js";
+import { REDDIT_COOKIE } from "./config.js";
+
+// Reddit asks apps to describe themselves in this format
+const REDDIT_USER_AGENT = "windows:reddit-saves-browser:v0.1 (personal use)";
+
+// Reddit: requests are spaced out, and retried a few times when Reddit is busy
+const REDDIT_DELAY = 1000;
+const REDDIT_MAX_ATTEMPTS = 4;
+// When fewer requests than this are left in Reddit's rate limit window, wait for the window to reset
+const MIN_REMAINING_REQUESTS = 5;
 
 // Arctic Shift has no published limit and weighs large requests more, so calls are spaced out
 const ARCHIVE_URL = "https://arctic-shift.photon-reddit.com/api/posts/ids";
@@ -143,6 +154,62 @@ async function fetchFromArchive(ids) {
   return [];
 }
 
+// ---- Reddit ---- //
+
+// Reddit tells how many requests are left in its current window. If it's nearly used up, wait for the reset
+async function waitIfNearRateLimit(headers) {
+  const remaining = Number(headers["x-ratelimit-remaining"]);
+  const resetSeconds = Number(headers["x-ratelimit-reset"]);
+
+  if (remaining < MIN_REMAINING_REQUESTS) {
+    console.info(`Reddit rate limit low (${remaining} left). Waiting ${resetSeconds}s`);
+    await sleep(resetSeconds * 1000);
+  }
+}
+
+// Fetch one post from Reddit. Returns its raw data, or null if it's deleted, private, or banned.
+// Throws when Reddit refuses requests altogether (like a network security block) or stays unreachable
+async function fetchFromReddit(id) {
+  for (let attempt = 1; attempt <= REDDIT_MAX_ATTEMPTS; attempt += 1) {
+    await sleep(REDDIT_DELAY);
+
+    // Bulk endpoints are blocked for cookie sessions, so it's one post per request
+    let response;
+
+    try {
+      response = await http.get(`https://www.reddit.com/comments/${id}.json`, {
+        headers: { "User-Agent": REDDIT_USER_AGENT, Cookie: `reddit_session=${REDDIT_COOKIE}` },
+        params: { raw_json: 1, limit: 1 },
+      });
+    } catch {
+      // A network error or timeout: try again
+      continue;
+    }
+
+    const status = response.status;
+    // A private subreddit answers 403 with JSON, a network security block with an HTML page
+    const isHtml = String(response.headers["content-type"]).includes("text/html");
+
+    await waitIfNearRateLimit(response.headers);
+
+    if (status === 200) {
+      const children = response.data[0].data.children;
+      return children.length > 0 ? children[0].data : null;
+    }
+
+    if (status === 404 || (status === 403 && !isHtml)) {
+      return null;
+    }
+
+    // Only "too many requests" and server errors can pass by asking again
+    if (status !== 429 && status < 500) {
+      throw new Error(`Reddit answered ${status}`);
+    }
+  }
+
+  throw new Error("Reddit stayed busy or unreachable");
+}
+
 // ---- Fetching posts ---- //
 
 // Fetch posts by id, like "1abc2de". Posts that can't be read are left out
@@ -152,6 +219,22 @@ export async function fetchPosts(ids) {
 
   archived.forEach((postData) => posts.push(formatPostData(postData)));
   console.info(`Fetched ${archived.length} of ${ids.length} posts from the archive`);
+
+  const missingIds = ids.filter((id) => !archived.some((postData) => postData.id === id));
+
+  for (const id of missingIds) {
+    try {
+      const postData = await fetchFromReddit(id);
+
+      if (postData) {
+        posts.push(formatPostData(postData));
+      }
+    } catch (error) {
+      // Reddit is refusing requests, so the rest would fail too
+      console.error(`Error fetching ${id} from Reddit: ${error.message}. Skipping the rest`);
+      break;
+    }
+  }
 
   return posts;
 }
