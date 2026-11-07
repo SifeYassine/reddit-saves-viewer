@@ -1,241 +1,157 @@
-import axios from "axios";
+// Fetches post data by id from the Arctic Shift archive, many posts per request.
+import { http } from "./http.js";
+import { sleep } from "./utils.js";
 
-const DELAY_BTW_REQUESTS = 1000;
-const MAX_RETRIES = 3;
-const MIN_REMAINING_REQUESTS = 5;
-const USER_AGENT = "windows:reddit-saves-browser:v0.1 (personal use)";
+// Arctic Shift has no published limit and weighs large requests more, so calls are spaced out
 const ARCHIVE_URL = "https://arctic-shift.photon-reddit.com/api/posts/ids";
+const ARCHIVE_DELAY = 3000;
 const ARCHIVE_TIMEOUT = 30000;
+const ARCHIVE_MAX_ATTEMPTS = 10;
+// Seconds to wait after "too many requests" when the archive doesn't say how long
+const ARCHIVE_DEFAULT_WAIT = 30;
 
-const rateLimit = { remaining: 1000, resetTime: Date.now() };
+let lastArchiveRequestAt = 0;
 
-// Extract media links
-function extractMediaLinks(mediaData) {
-  if (!mediaData) {
+// ---- Reading post data ---- //
+
+// A gallery's image links, from its media metadata (`m` is the content type, like "image/png")
+function extractGalleryLinks(postData) {
+  const links = [];
+
+  Object.entries(postData.media_metadata).forEach(([key, item]) => {
+    const extension = item.m ? item.m.split("/")[1] : "jpg";
+    links.push(`https://i.redd.it/${key}.${extension}`);
+  });
+
+  return links;
+}
+
+// A Reddit video's file, or the post's link if the file isn't listed
+function extractVideoLinks(postData) {
+  const media = postData.media || postData.secure_media;
+
+  if (media && media.reddit_video && media.reddit_video.fallback_url) {
+    return [media.reddit_video.fallback_url];
+  }
+
+  return [postData.url];
+}
+
+// A post's raw links, which media.js turns into checked file links
+function getMediaLinks(postData) {
+  // A crosspost shows the original post's media
+  if (postData.crosspost_parent_list && postData.crosspost_parent_list.length > 0) {
+    return getMediaLinks(postData.crosspost_parent_list[0]);
+  }
+
+  if (postData.is_self) {
     return [];
   }
 
-  return Object.entries(mediaData).map(([key, item]) => {
-    const extension = item?.m?.split("/")[1] || "jpg";
-    return `https://i.redd.it/${key}.${extension}`;
-  });
-}
-
-// Extract video media links
-function extractVideoMediaLinks(postData, url) {
-  const fallbackUrl = postData.media?.reddit_video?.fallback_url || postData.secure_media?.reddit_video?.fallback_url;
-
-  return [fallbackUrl ?? url];
-}
-
-// Determine media type
-function determineMediaType(postData) {
-  const { url, is_video, is_self, media_metadata, crosspost_parent_list } = postData;
-
-  if (crosspost_parent_list?.[0]) return "crosspost";
-  if (is_self) return "none";
-  if (is_video) return "video";
-  if (media_metadata) return "gallery";
-  if (url) return "direct";
-
-  return "none";
-}
-
-// Collect each post's raw links: media.js turns them into direct file links
-function resolveMediaLinks(postData) {
-  const { url, media_metadata, crosspost_parent_list } = postData;
-  const mediaType = determineMediaType(postData);
-
-  switch (mediaType) {
-    case "crosspost":
-      return resolveMediaLinks(crosspost_parent_list[0]);
-
-    case "video":
-      return extractVideoMediaLinks(postData, url);
-
-    case "gallery":
-      return extractMediaLinks(media_metadata);
-
-    case "direct":
-      return [url];
-
-    default:
-      return [];
+  if (postData.is_video) {
+    return extractVideoLinks(postData);
   }
+
+  if (postData.media_metadata) {
+    return extractGalleryLinks(postData);
+  }
+
+  // Archive data can be incomplete, so don't assume the link is there
+  if (!postData.url) {
+    return [];
+  }
+
+  return [postData.url];
 }
 
-// Reddit's own copy of the media, used if the original host no longer has it
+// Reddit's own copy of the media, preferring a video over a still image. Null if it kept none
 function getPreviewUrl(postData) {
-  const source = postData.crosspost_parent_list?.[0] ?? postData;
+  // A crosspost shows the original post's media
+  if (postData.crosspost_parent_list && postData.crosspost_parent_list.length > 0) {
+    return getPreviewUrl(postData.crosspost_parent_list[0]);
+  }
 
-  return source.preview?.reddit_video_preview?.fallback_url ?? source.preview?.images?.[0]?.source?.url ?? null;
-}
+  const preview = postData.preview;
 
-// Format post data directly from the post object
-function formatPostData(postData, url) {
-  if (!postData) {
+  if (!preview) {
     return null;
   }
 
-  const { author, title, subreddit, selftext, created_utc } = postData;
+  if (preview.reddit_video_preview && preview.reddit_video_preview.fallback_url) {
+    return preview.reddit_video_preview.fallback_url;
+  }
 
+  if (preview.images && preview.images.length > 0 && preview.images[0].source) {
+    return preview.images[0].source.url;
+  }
+
+  return null;
+}
+
+// A post as it's saved, from Reddit's or the archive's data (both use Reddit's format)
+function formatPostData(postData) {
   return {
-    url,
-    author,
-    title,
-    subreddit,
-    content: selftext || "",
-    media_links: resolveMediaLinks(postData),
+    url: `https://www.reddit.com${postData.permalink}`,
+    author: postData.author,
+    title: postData.title,
+    subreddit: postData.subreddit,
+    content: postData.selftext || "",
+    media_links: getMediaLinks(postData),
     preview_url: getPreviewUrl(postData),
-    created_at: created_utc,
+    created_at: postData.created_utc,
   };
 }
 
-// Remember the limits Reddit reports with each response
-function recordRateLimit(headers) {
-  rateLimit.remaining = parseInt(headers["x-ratelimit-remaining"] ?? "1000", 10);
-  rateLimit.resetTime = Date.now() + parseInt(headers["x-ratelimit-reset"] ?? "0", 10) * 1000;
-}
+// ---- Arctic Shift archive ---- //
 
-// Before each request, wait out the window if it's nearly used up, then space requests apart
-async function waitForRateLimit() {
-  const now = Date.now();
+// Fetch posts from the archive, which keeps posts Reddit no longer serves.
+// Returns the raw data of the ones it has, or an empty list if the request failed
+async function fetchFromArchive(ids) {
+  for (let attempt = 1; attempt <= ARCHIVE_MAX_ATTEMPTS; attempt += 1) {
+    const wait = lastArchiveRequestAt + ARCHIVE_DELAY - Date.now();
 
-  if (rateLimit.remaining < MIN_REMAINING_REQUESTS && now < rateLimit.resetTime) {
-    const waitTime = rateLimit.resetTime - now;
-    console.info(`Rate limit low (${rateLimit.remaining}). Waiting ${waitTime}ms`);
-    await new Promise((resolve) => setTimeout(resolve, waitTime));
-  }
-
-  await new Promise((resolve) => setTimeout(resolve, DELAY_BTW_REQUESTS));
-}
-
-// Network security answers with an HTML page, while a private subreddit's 403 is JSON
-function isNetworkSecurityBlock(error) {
-  return error.response?.status === 403 && String(error.response.headers["content-type"]).includes("text/html");
-}
-
-// Fetch one post by Id. Returns null if it can't be read
-async function requestPost(id, retries = MAX_RETRIES) {
-  await waitForRateLimit();
-
-  try {
-    // Reddit's network security blocks the bulk endpoints (/api/info, /by_id) for cookie sessions.
-    // raw_json stops Reddit from escaping "&" as "&amp;" in links and text
-    const response = await axios.get(`https://www.reddit.com/comments/${id}.json`, {
-      headers: { Cookie: `reddit_session=${process.env.REDDIT_COOKIE}`, "User-Agent": USER_AGENT },
-      params: { raw_json: 1, limit: 1 },
-    });
-
-    recordRateLimit(response.headers);
-
-    return response.data?.[0]?.data?.children?.[0]?.data ?? null;
-  } catch (error) {
-    const isBlocked = isNetworkSecurityBlock(error);
-
-    // Missing, or in a private or banned subreddit
-    if (error.response?.status === 404 || (error.response?.status === 403 && !isBlocked)) {
-      return null;
+    if (wait > 0) {
+      await sleep(wait);
     }
 
-    if (error.response?.status === 429 && retries > 0) {
-      recordRateLimit(error.response.headers);
-      return await requestPost(id, retries - 1);
-    }
+    lastArchiveRequestAt = Date.now();
 
-    throw error;
-  }
-}
-
-// Fetch posts in bulk from the Arctic Shift archive, as a Map of Id -> post.
-// It also keeps posts that Reddit no longer serves, but can lag behind very recent ones
-async function fetchFromArchive(ids, retries = MAX_RETRIES) {
-  try {
-    const response = await axios.get(ARCHIVE_URL, {
-      headers: { "User-Agent": USER_AGENT },
-      params: { ids: ids.join(",") },
-      timeout: ARCHIVE_TIMEOUT,
-    });
-
-    return new Map((response.data?.data ?? []).map((post) => [post.id, post]));
-  } catch (error) {
-    if (error.response?.status === 429 && retries > 0) {
-      const reset = parseInt(error.response.headers["x-ratelimit-reset"] ?? "5", 10);
-
-      console.info(`Archive rate limit reached. Waiting ${reset}s`);
-      await new Promise((resolve) => setTimeout(resolve, reset * 1000));
-
-      return await fetchFromArchive(ids, retries - 1);
-    }
-
-    console.error(`Error fetching from archive: ${error.message}`);
-    return new Map();
-  }
-}
-
-// Fetch the image links of galleries by Id. Returns null if a request failed
-export async function fetchGalleryLinks(ids) {
-  const archived = await fetchFromArchive(ids);
-  const galleries = new Map();
-
-  try {
-    for (const id of ids) {
-      const post = archived.get(id) ?? (await requestPost(id));
-
-      if (post) {
-        galleries.set(id, extractMediaLinks(post.media_metadata));
-      }
-    }
-
-    return galleries;
-  } catch (error) {
-    console.error(`Error fetching galleries: ${error.message}`);
-    return null;
-  }
-}
-
-// Fetch multiple posts: in bulk from the archive, then one by one from Reddit for any it lacks
-export async function fetchBatchFromReddit(urls) {
-  const idsByUrl = new Map();
-
-  for (const url of urls) {
-    const id = url.match(/\/comments\/([^/]+)/)?.[1];
-
-    if (id) {
-      idsByUrl.set(url, id);
-    }
-  }
-
-  if (idsByUrl.size === 0) {
-    return [];
-  }
-
-  const archived = await fetchFromArchive([...idsByUrl.values()]);
-  const posts = [];
-
-  console.info(`Fetched ${archived.size} of ${idsByUrl.size} posts from the archive`);
-
-  for (const [url, id] of idsByUrl) {
-    if (archived.has(id)) {
-      posts.push(formatPostData(archived.get(id), url));
-      continue;
-    }
+    let response;
 
     try {
-      const post = await requestPost(id);
-
-      if (post) {
-        posts.push(formatPostData(post, url));
-      }
+      response = await http.get(ARCHIVE_URL, { params: { ids: ids.join(",") }, timeout: ARCHIVE_TIMEOUT });
     } catch (error) {
-      console.error(`Error fetching ${url}: ${error.message}`);
-
-      // Stop instead of repeating requests Reddit has refused
-      if (isNetworkSecurityBlock(error)) {
-        break;
-      }
+      console.error(`Error fetching from the archive: ${error.message}`);
+      return [];
     }
+
+    if (response.status === 200) {
+      return response.data.data;
+    }
+
+    if (response.status !== 429) {
+      console.error(`The archive answered ${response.status}`);
+      return [];
+    }
+
+    // Too many requests: wait as long as the archive asks, then try again
+    const seconds = Number(response.headers["x-ratelimit-reset"]) || ARCHIVE_DEFAULT_WAIT;
+    console.info(`Archive rate limit reached. Waiting ${seconds}s`);
+    await sleep(seconds * 1000);
   }
+
+  return [];
+}
+
+// ---- Fetching posts ---- //
+
+// Fetch posts by id, like "1abc2de". Posts that can't be read are left out
+export async function fetchPosts(ids) {
+  const posts = [];
+  const archived = await fetchFromArchive(ids);
+
+  archived.forEach((postData) => posts.push(formatPostData(postData)));
+  console.info(`Fetched ${archived.length} of ${ids.length} posts from the archive`);
 
   return posts;
 }
