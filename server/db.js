@@ -12,6 +12,10 @@ function toPost(row) {
   return { ...row, media_links: JSON.parse(row.media_links) };
 }
 
+function toRow(post) {
+  return { ...post, media_links: JSON.stringify(post.media_links) };
+}
+
 // One saved post, or null if it isn't saved
 export function getPost(url) {
   const row = db.select().from(postsTable).where(eq(postsTable.url, url)).get();
@@ -43,6 +47,22 @@ export function getPostList() {
     .from(postsTable)
     .orderBy(desc(postsTable.created_at))
     .all();
+}
+
+// Posts already saved are left as they are
+export function insertPosts(posts) {
+  db.insert(postsTable).values(posts.map(toRow)).onConflictDoNothing().run();
+}
+
+export function updatePostMedia(post) {
+  db.update(postsTable)
+    .set({ media_links: JSON.stringify(post.media_links), media_status: post.media_status })
+    .where(eq(postsTable.url, post.url))
+    .run();
+}
+
+export function deletePost(url) {
+  db.delete(postsTable).where(eq(postsTable.url, url)).run();
 }
 
 export function closeDb() {
