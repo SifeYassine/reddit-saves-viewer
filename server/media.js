@@ -234,6 +234,77 @@ async function resolveRedditLink(link, parsed, context) {
   return available(links);
 }
 
+// ---- Reddit videos ---- //
+
+// The video-only file with the highest resolution in a playlist, like "DASH_1080.mp4". Null if none
+function pickBestVideoFile(playlist) {
+  let bestFile = null;
+  let bestHeight = -1;
+
+  for (const match of playlist.matchAll(/<BaseURL>([^<]+)<\/BaseURL>/g)) {
+    const file = match[1];
+    const heightMatch = file.match(/_(\d+)/);
+    const height = heightMatch ? Number(heightMatch[1]) : 0;
+
+    if (!/audio/i.test(file) && height > bestHeight) {
+      bestFile = file;
+      bestHeight = height;
+    }
+  }
+
+  return bestFile;
+}
+
+// A v.redd.it link: either a file, like v.redd.it/abc/DASH_720, or the bare video, like v.redd.it/abc
+async function resolveRedditVideo(link, parsed, context) {
+  const [id, file] = parsed.pathname.split("/").filter(Boolean);
+
+  if (!id) {
+    return NONE;
+  }
+
+  if (file) {
+    // Drop any query, like ?source=fallback. Older file names have no extension, and adding one breaks them
+    const fileUrl = `https://v.redd.it${parsed.pathname}`;
+    const result = await probe(fileUrl);
+
+    if (result.isMedia) {
+      return available([{ url: fileUrl, type: getMediaType(result.type) }]);
+    }
+
+    if (result.isTransient) {
+      return PENDING;
+    }
+
+    return resolveFromPreview(context.previewUrl);
+  }
+
+  // A bare link redirects to the post, but the video's playlist names its files
+  let response;
+
+  try {
+    response = await http.get(`https://v.redd.it/${id}/DASHPlaylist.mpd`);
+  } catch {
+    return PENDING;
+  }
+
+  if (isTransient(response.status)) {
+    return PENDING;
+  }
+
+  if (response.status !== 200) {
+    return resolveFromPreview(context.previewUrl);
+  }
+
+  const bestFile = pickBestVideoFile(String(response.data));
+
+  if (!bestFile) {
+    return UNAVAILABLE;
+  }
+
+  return available([{ url: `https://v.redd.it/${id}/${bestFile}`, type: "video" }]);
+}
+
 // ---- Posts ---- //
 
 // Send a raw link to the code for its host
@@ -246,6 +317,10 @@ async function resolveLink(link, context) {
 
   if (hostMatches(parsed.hostname, "reddit.com")) {
     return resolveRedditLink(link, parsed, context);
+  }
+
+  if (parsed.hostname === "v.redd.it") {
+    return resolveRedditVideo(link, parsed, context);
   }
 
   return resolveOtherLink(link, parsed, context);
