@@ -1,69 +1,12 @@
+// The HTTP API. The work itself lives in posts.js and db.js
 import Fastify from "fastify";
-import fastifyStatic from "@fastify/static";
 import fastifyCors from "@fastify/cors";
-import path from "path";
-import { fetchBatchFromReddit } from "./reddit.js";
-import { resolvePostsMedia } from "./media.js";
-import { retryPendingPosts } from "./retry.js";
-import { getPosts, insertPosts, getPostsCount, deletePosts, closeDb, dbPath } from "./cache.js";
+import { addPosts, recheckPost } from "./posts.js";
+import { getPost, getPosts, getPostList, deletePost, closeDb } from "./db.js";
+import { PORT, CLIENT_URL, DB_PATH } from "./config.js";
 
-const rootPath = path.join(import.meta.dirname, "..", "public");
-const PORT = process.env.PORT ?? 3000;
-const BATCH_SIZE = 60;
-
-// Initialize Fastify server instance
 const fastify = Fastify({ logger: true });
-// Register CORS
-await fastify.register(fastifyCors, { origin: process.env.CLIENT_URL });
-await fastify.register(fastifyStatic, { root: rootPath, prefix: "/public/" });
-
-// Fetch posts with Batching & Caching
-fastify.post("/api/fetch-posts", async (request) => {
-  const { urls } = request.body;
-  const postMap = getPosts(urls);
-  const missingUrls = urls.filter((url) => !postMap.has(url));
-
-  request.log.info(`Fetching ${urls.length} posts: ${postMap.size} cached, ${missingUrls.length} missing`);
-
-  retryPendingPosts([...postMap.values()]);
-
-  // Fetch missing posts in batches
-  for (let i = 0; i < missingUrls.length; i += BATCH_SIZE) {
-    const batch = missingUrls.slice(i, i + BATCH_SIZE);
-    const batchPosts = await resolvePostsMedia(await fetchBatchFromReddit(batch));
-
-    if (batchPosts.length > 0) {
-      insertPosts(batchPosts);
-    }
-
-    for (const post of batchPosts) {
-      postMap.set(post.url, post);
-    }
-  }
-
-  // Return posts in the exact order requested
-  return { posts: urls.map((url) => postMap.get(url)).filter(Boolean) };
-});
-
-// Get cache statistics
-fastify.get("/api/cache-stats", async () => ({ cachedPosts: getPostsCount() }));
-
-// Clear cache
-fastify.delete("/api/cache", async () => {
-  deletePosts();
-  return { message: "Cache cleared successfully" };
-});
-
-// Server Lifecycle
-async function start() {
-  try {
-    await fastify.listen({ port: PORT });
-    fastify.log.info(`SQLite cache initialized at: ${dbPath}`);
-  } catch (err) {
-    fastify.log.error(err);
-    process.exit(1);
-  }
-}
+await fastify.register(fastifyCors, { origin: CLIENT_URL });
 
 async function gracefulShutdown(signal) {
   fastify.log.info(`Received ${signal}, closing server...`);
@@ -72,7 +15,55 @@ async function gracefulShutdown(signal) {
   process.exit(0);
 }
 
+// Every post's url, title, subreddit, and author, newest first. The app searches and filters this list
+fastify.get("/api/post-list", async () => getPostList());
+
+// Full data for the posts on a page, in the requested order. Body: { urls }
+fastify.post("/api/fetch-posts", async (request) => {
+  const posts = getPosts(request.body.urls);
+  return { posts };
+});
+
+// Add new links: fetch, check, and save them. Body: { urls }
+fastify.post("/api/add-posts", async (request) => {
+  const counts = await addPosts(request.body.urls);
+  request.log.info(counts, "Added posts");
+
+  return counts;
+});
+
+// Check one post's media again. Body: { url }
+fastify.post("/api/recheck-post", async (request, reply) => {
+  const { url } = request.body;
+  const post = getPost(url);
+
+  if (!post) {
+    return reply.code(404).send({ error: "Post not found" });
+  }
+
+  const outcome = await recheckPost(post);
+  request.log.info(`Rechecked ${url}: ${outcome.result}`);
+
+  return outcome;
+});
+
+// Delete one post from the database. Body: { url }
+fastify.post("/api/delete-post", async (request) => {
+  const { url } = request.body;
+
+  deletePost(url);
+  request.log.info(`Deleted ${url}`);
+
+  return { deleted: true };
+});
+
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 
-start();
+try {
+  await fastify.listen({ port: PORT });
+  fastify.log.info(`Database: ${DB_PATH}`);
+} catch (err) {
+  fastify.log.error(err);
+  process.exit(1);
+}
