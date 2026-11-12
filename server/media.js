@@ -8,6 +8,12 @@ import { MEDIA_CONCURRENCY } from "./config.js";
 
 const PREVIEW_RECHECK_DELAY = 2000;
 
+// Redgifs has a strict hourly limit on guest tokens
+const REDGIFS_API = "https://api.redgifs.com/v2";
+const REDGIFS_DELAY = 500;
+const REDGIFS_TOKEN_LIFETIME = 23 * 60 * 60 * 1000;
+const REDGIFS_DEFAULT_COOLDOWN = 60 * 60 * 1000;
+
 // Network errors that won't fix themselves, like a domain that no longer exists
 const PERMANENT_ERRORS = ["ENOTFOUND", "ERR_INVALID_URL", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED"];
 
@@ -20,6 +26,9 @@ const VIDEO_EXTENSION = /\.(mp4|webm)$/i;
 const NONE = { status: "none", links: [] };
 const UNAVAILABLE = { status: "unavailable", links: [] };
 const PENDING = { status: "pending", links: [] };
+
+// The Redgifs guest token, and when lookups may resume after hitting the rate limit
+const redgifs = { token: null, expiresAt: 0, cooldownUntil: 0 };
 
 // ---- Helpers ---- //
 
@@ -305,6 +314,186 @@ async function resolveRedditVideo(link, parsed, context) {
   return available([{ url: `https://v.redd.it/${id}/${bestFile}`, type: "video" }]);
 }
 
+// ---- Redgifs ---- //
+
+// Redgifs pages and Reddit's Redgifs embeds need a lookup. Direct media.redgifs.com files don't
+function isRedgifsLookupLink(parsed) {
+  const isRedgifsPage = hostMatches(parsed.hostname, "redgifs.com") && parsed.hostname !== "media.redgifs.com";
+  const isRedditEmbed = hostMatches(parsed.hostname, "redditmedia.com") && parsed.pathname.startsWith("/mediaembed/");
+
+  return isRedgifsPage || isRedditEmbed;
+}
+
+// The clip id in a Redgifs page link, like "name" in redgifs.com/watch/name
+function getRedgifsId(parsed) {
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const lastSegment = segments.length > 0 ? segments[segments.length - 1] : "";
+  // Drop any extension or suffix, like in Name-large.mp4
+  const name = lastSegment.split(".")[0].split("-")[0];
+
+  return name.toLowerCase();
+}
+
+// Older posts only have a Reddit embed page that names the clip.
+// Returns the clip id, "" if the page names none, or null if it didn't load
+async function fetchRedgifsIdFromEmbed(link) {
+  let response;
+
+  try {
+    response = await http.get(link);
+  } catch {
+    return null;
+  }
+
+  if (isTransient(response.status)) {
+    return null;
+  }
+
+  // The page names the clip in a link, sometimes URL-encoded
+  const page = String(response.data).replace(/%2F/gi, "/");
+  const match = page.match(/redgifs\.com\/(?:ifr|watch)\/([a-zA-Z0-9]+)/);
+
+  return match ? match[1].toLowerCase() : "";
+}
+
+// A guest token, reused until it expires
+async function getRedgifsToken() {
+  if (redgifs.token && Date.now() < redgifs.expiresAt) {
+    return redgifs.token;
+  }
+
+  const response = await http.get(`${REDGIFS_API}/auth/temporary`);
+
+  if (response.status !== 200 || !response.data.token) {
+    throw new Error(`Redgifs token request failed with status ${response.status}`);
+  }
+
+  redgifs.token = response.data.token;
+  redgifs.expiresAt = Date.now() + REDGIFS_TOKEN_LIFETIME;
+
+  return redgifs.token;
+}
+
+async function requestRedgifsClip(id) {
+  const token = await getRedgifsToken();
+
+  return http.get(`${REDGIFS_API}/gifs/${id}`, { headers: { Authorization: `Bearer ${token}` } });
+}
+
+// Look up one clip. Returns { url }, { deleted: true }, or null to try again later
+async function lookupRedgifs(id) {
+  let response;
+
+  try {
+    response = await requestRedgifsClip(id);
+
+    // The token stopped working early: get a new one and ask again
+    if (response.status === 401) {
+      redgifs.token = null;
+      response = await requestRedgifsClip(id);
+    }
+  } catch {
+    return null;
+  }
+
+  if (response.status === 404 || response.status === 410) {
+    return { deleted: true };
+  }
+
+  // Too many requests: pause every lookup for as long as Redgifs asks
+  if (response.status === 429) {
+    const seconds = Number(response.headers["retry-after"]);
+    const wait = seconds > 0 ? seconds * 1000 : REDGIFS_DEFAULT_COOLDOWN;
+
+    redgifs.cooldownUntil = Date.now() + wait;
+    console.warn(`Redgifs rate limit hit. Pausing lookups for ${Math.round(wait / 60000)} minutes`);
+
+    return null;
+  }
+
+  const gif = response.data ? response.data.gif : null;
+
+  if (response.status !== 200 || !gif || !gif.urls) {
+    return null;
+  }
+
+  const url = gif.urls.hd || gif.urls.sd;
+
+  return url ? { url } : null;
+}
+
+// Look up every Redgifs clip, one at a time, each clip once.
+// Returns a Map of link -> { url }, { deleted: true }, or { notFound: true }. Missing links failed to load
+async function lookupAllRedgifs(posts) {
+  const clipsById = new Map();
+  const clipsByLink = new Map();
+
+  for (const post of posts) {
+    for (const link of post.media_links) {
+      const parsed = parseUrl(link);
+
+      if (!parsed || !isRedgifsLookupLink(parsed) || clipsByLink.has(link)) {
+        continue;
+      }
+
+      let id;
+
+      if (hostMatches(parsed.hostname, "redgifs.com")) {
+        id = getRedgifsId(parsed);
+      } else {
+        id = await fetchRedgifsIdFromEmbed(link);
+      }
+
+      if (id === "") {
+        clipsByLink.set(link, { notFound: true });
+        continue;
+      }
+
+      if (id === null) {
+        continue;
+      }
+
+      const isCoolingDown = Date.now() < redgifs.cooldownUntil;
+
+      if (!clipsById.has(id) && !isCoolingDown) {
+        clipsById.set(id, await lookupRedgifs(id));
+        await sleep(REDGIFS_DELAY);
+      }
+
+      const clip = clipsById.get(id);
+
+      if (clip) {
+        clipsByLink.set(link, clip);
+      }
+    }
+  }
+
+  return clipsByLink;
+}
+
+// Uses the lookups from lookupAllRedgifs
+function resolveRedgifs(link, context) {
+  const clip = context.redgifs.get(link);
+
+  if (!clip) {
+    return PENDING;
+  }
+
+  if (clip.notFound) {
+    return UNAVAILABLE;
+  }
+
+  if (clip.deleted) {
+    return resolveFromPreview(context.previewUrl);
+  }
+
+  // Redgifs hosts both videos and images
+  const pathname = parseUrl(clip.url).pathname;
+  const type = VIDEO_EXTENSION.test(pathname) ? "video" : "image";
+
+  return available([{ url: clip.url, type }]);
+}
+
 // ---- Posts ---- //
 
 // Send a raw link to the code for its host
@@ -323,12 +512,17 @@ async function resolveLink(link, context) {
     return resolveRedditVideo(link, parsed, context);
   }
 
+  if (isRedgifsLookupLink(parsed)) {
+    return resolveRedgifs(link, context);
+  }
+
   return resolveOtherLink(link, parsed, context);
 }
 
 // Check each of a post's links, then combine the outcomes into its media
 async function resolvePost(post, lookups) {
   const context = {
+    redgifs: lookups.redgifs,
     galleries: lookups.galleries,
     previewUrl: post.preview_url,
     postId: getPostId(post.url),
@@ -375,9 +569,11 @@ async function resolvePost(post, lookups) {
   return { ...post, media_links: links, media_status: status };
 }
 
-// Check posts whose media_links are raw links. Returns the checked posts, in the same order
+// Check posts whose media_links are raw links. Redgifs and crosspost galleries are looked up first,
+// all together. Returns the checked posts, in the same order
 export async function resolvePostsMedia(posts) {
   const lookups = {
+    redgifs: await lookupAllRedgifs(posts),
     galleries: await fetchCrosspostGalleries(posts),
   };
   const checkedPosts = [];
