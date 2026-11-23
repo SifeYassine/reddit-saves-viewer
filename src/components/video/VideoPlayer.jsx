@@ -1,0 +1,164 @@
+import { useState, useRef } from "react";
+import { VideoCover } from "@/components/video/VideoCover";
+import { VideoTimeline } from "@/components/video/VideoTimeline";
+import { VideoControls } from "@/components/video/VideoControls";
+import { cn } from "@/lib/utils";
+
+const DEFAULT_ASPECT_RATIO = 16 / 9;
+
+// A video with custom controls. It starts muted.
+// `fill` makes the player take its parent's shape, for slides in a carousel, instead of the video's own.
+//
+// How it works: the buttons act on the <video> element directly (play, pause, seek, volume).
+// The video then fires events (play, pause, timeupdate, ...), and those handlers update the state
+// the controls display. So the <video> is the single source of truth, and the state only mirrors it.
+export function VideoPlayer({ src, poster, fill = false }) {
+  const playerRef = useRef(null);
+  const videoRef = useRef(null);
+
+  // "ready" before the first play, then "playing", "paused", or "ended"
+  const [status, setStatus] = useState("ready");
+  const [hasError, setHasError] = useState(false);
+  const [posterFailed, setPosterFailed] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(true);
+
+  const isPlaying = status === "playing";
+  // The thumbnail and big play button, shown before playback and again at the end
+  const showCover = status === "ready" || status === "ended";
+  // With a thumbnail nothing is downloaded until play. Without one, load just enough to show the first frame
+  const hasPoster = Boolean(poster) && !posterFailed;
+
+  // ---- Controls: they act on the video ----
+
+  function togglePlay() {
+    const video = videoRef.current;
+
+    if (video.paused) {
+      // Play fails harmlessly when the browser blocks it
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }
+
+  function toggleMute() {
+    videoRef.current.muted = !videoRef.current.muted;
+  }
+
+  function changeVolume(newVolume) {
+    videoRef.current.volume = newVolume;
+    videoRef.current.muted = newVolume === 0;
+  }
+
+  function seek(time) {
+    videoRef.current.currentTime = time;
+    // Move the timeline now, instead of waiting for the next timeupdate event
+    setCurrentTime(time);
+  }
+
+  // ---- Video events: they update what the controls show ----
+
+  function handlePlay() {
+    setStatus("playing");
+  }
+
+  function handlePause() {
+    setStatus("paused");
+  }
+
+  function handleDurationChange(event) {
+    setDuration(event.currentTarget.duration || 0);
+  }
+
+  function handleTimeUpdate(event) {
+    setCurrentTime(event.currentTarget.currentTime);
+  }
+
+  function handleVolumeChange(event) {
+    setVolume(event.currentTarget.volume);
+    setIsMuted(event.currentTarget.muted);
+  }
+
+  if (hasError) {
+    return (
+      <div
+        className="flex items-center justify-center rounded-xl bg-black text-sm text-white/60"
+        style={{ aspectRatio: DEFAULT_ASPECT_RATIO }}
+      >
+        Video unavailable
+      </div>
+    );
+  }
+
+  return (
+    <div
+      aria-label="Video player"
+      className={cn(
+        "group/player relative w-full overflow-hidden bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white",
+        fill ? "h-full" : "max-h-[75vh] rounded-xl",
+      )}
+      ref={playerRef}
+      role="region"
+      style={fill ? undefined : { aspectRatio }}
+    >
+      <video
+        className="absolute inset-0 h-full w-full object-contain"
+        muted
+        onClick={togglePlay}
+        onDurationChange={handleDurationChange}
+        onError={() => setHasError(true)}
+        onPause={handlePause}
+        onPlay={handlePlay}
+        onTimeUpdate={handleTimeUpdate}
+        onVolumeChange={handleVolumeChange}
+        playsInline
+        preload={hasPoster ? "none" : "metadata"}
+        ref={videoRef}
+        src={hasPoster ? src : `${src}#t=0.1`}
+      />
+
+      {showCover && (
+        <VideoCover
+          hasEnded={status === "ended"}
+          onPlay={togglePlay}
+          onPosterError={() => setPosterFailed(true)}
+          poster={hasPoster ? poster : null}
+        />
+      )}
+
+      {!showCover && (
+        // data-video-controls tells a surrounding carousel not to swipe when dragging here
+        <div
+          className={cn(
+            "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/35 via-black/10 to-transparent px-3 pb-2.5 pt-14 transition-opacity duration-200",
+          )}
+          data-video-controls
+        >
+          <VideoTimeline
+            aspectRatio={aspectRatio}
+            currentTime={currentTime}
+            duration={duration}
+            onSeek={seek}
+            playerRef={playerRef}
+            src={src}
+          />
+
+          <VideoControls
+            currentTime={currentTime}
+            duration={duration}
+            isMuted={isMuted}
+            isPlaying={isPlaying}
+            onToggleMute={toggleMute}
+            onTogglePlay={togglePlay}
+            onVolumeChange={changeVolume}
+            volume={volume}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
