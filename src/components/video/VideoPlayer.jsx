@@ -1,10 +1,11 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { Loader2 } from "lucide-react";
 import { VideoCover } from "@/components/video/VideoCover";
 import { VideoTimeline } from "@/components/video/VideoTimeline";
 import { VideoControls } from "@/components/video/VideoControls";
 import { cn } from "@/lib/utils";
 
+const SPEEDS = [1, 1.25, 1.5, 2];
 const DEFAULT_ASPECT_RATIO = 16 / 9;
 
 // A video with custom controls. It starts muted.
@@ -22,12 +23,14 @@ export function VideoPlayer({ src, poster, fill = false }) {
   const [isBuffering, setIsBuffering] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [buffered, setBuffered] = useState(0);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(true);
+  const [speed, setSpeed] = useState(1);
 
   const isPlaying = status === "playing";
   // The thumbnail and big play button, shown before playback and again at the end
@@ -63,6 +66,22 @@ export function VideoPlayer({ src, poster, fill = false }) {
     setCurrentTime(time);
   }
 
+  function toggleFullscreen() {
+    if (document.fullscreenElement) {
+      document.exitFullscreen();
+    } else {
+      playerRef.current.requestFullscreen();
+    }
+  }
+
+  function cycleSpeed() {
+    const nextIndex = (SPEEDS.indexOf(speed) + 1) % SPEEDS.length;
+    const nextSpeed = SPEEDS[nextIndex];
+
+    videoRef.current.playbackRate = nextSpeed;
+    setSpeed(nextSpeed);
+  }
+
   // ---- Video events: they update what the controls show ----
 
   function handlePlay() {
@@ -71,6 +90,11 @@ export function VideoPlayer({ src, poster, fill = false }) {
 
   function handlePause() {
     setStatus("paused");
+  }
+
+  // Fires after pause when the video reaches its end
+  function handleEnded() {
+    setStatus("ended");
   }
 
   function handleLoadedMetadata(event) {
@@ -114,6 +138,19 @@ export function VideoPlayer({ src, poster, fill = false }) {
     }
   }
 
+  function handleFullscreenChange() {
+    setIsFullscreen(document.fullscreenElement === playerRef.current);
+  }
+
+  // Fullscreen can also be left with Esc, so listen for the change itself
+  useEffect(() => {
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+    };
+  }, []);
+
   if (hasError) {
     return (
       <div
@@ -130,17 +167,19 @@ export function VideoPlayer({ src, poster, fill = false }) {
       aria-label="Video player"
       className={cn(
         "group/player relative w-full overflow-hidden bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white",
-        fill ? "h-full" : "max-h-[75vh] rounded-xl",
+        !isFullscreen && (fill ? "h-full" : "max-h-[75vh] rounded-xl"),
       )}
       ref={playerRef}
       role="region"
-      style={fill ? undefined : { aspectRatio }}
+      style={isFullscreen || fill ? undefined : { aspectRatio }}
     >
       <video
         className="absolute inset-0 h-full w-full object-contain"
         muted
         onClick={togglePlay}
+        onDoubleClick={toggleFullscreen}
         onDurationChange={handleDurationChange}
+        onEnded={handleEnded}
         onError={() => setHasError(true)}
         onLoadedMetadata={handleLoadedMetadata}
         onPause={handlePause}
@@ -193,11 +232,15 @@ export function VideoPlayer({ src, poster, fill = false }) {
           <VideoControls
             currentTime={currentTime}
             duration={duration}
+            isFullscreen={isFullscreen}
             isMuted={isMuted}
             isPlaying={isPlaying}
+            onCycleSpeed={cycleSpeed}
+            onToggleFullscreen={toggleFullscreen}
             onToggleMute={toggleMute}
             onTogglePlay={togglePlay}
             onVolumeChange={changeVolume}
+            speed={speed}
             volume={volume}
           />
         </div>
