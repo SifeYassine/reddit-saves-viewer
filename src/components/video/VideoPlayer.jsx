@@ -1,4 +1,5 @@
 import { useState, useRef } from "react";
+import { Loader2 } from "lucide-react";
 import { VideoCover } from "@/components/video/VideoCover";
 import { VideoTimeline } from "@/components/video/VideoTimeline";
 import { VideoControls } from "@/components/video/VideoControls";
@@ -18,11 +19,13 @@ export function VideoPlayer({ src, poster, fill = false }) {
 
   // "ready" before the first play, then "playing", "paused", or "ended"
   const [status, setStatus] = useState("ready");
+  const [isBuffering, setIsBuffering] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
   const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [buffered, setBuffered] = useState(0);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(true);
 
@@ -70,6 +73,16 @@ export function VideoPlayer({ src, poster, fill = false }) {
     setStatus("paused");
   }
 
+  function handleLoadedMetadata(event) {
+    const video = event.currentTarget;
+
+    setDuration(video.duration || 0);
+
+    if (video.videoWidth && video.videoHeight) {
+      setAspectRatio(video.videoWidth / video.videoHeight);
+    }
+  }
+
   function handleDurationChange(event) {
     setDuration(event.currentTarget.duration || 0);
   }
@@ -81,6 +94,24 @@ export function VideoPlayer({ src, poster, fill = false }) {
   function handleVolumeChange(event) {
     setVolume(event.currentTarget.volume);
     setIsMuted(event.currentTarget.muted);
+  }
+
+  // How far the video has downloaded, shown as a lighter bar on the timeline
+  function handleProgress(event) {
+    const ranges = event.currentTarget.buffered;
+
+    if (ranges.length > 0) {
+      setBuffered(ranges.end(ranges.length - 1));
+    }
+  }
+
+  // The thumbnail sets the player's shape until the video's own size is known
+  function handlePosterLoad(event) {
+    const image = event.currentTarget;
+
+    if (image.naturalWidth && image.naturalHeight && status === "ready") {
+      setAspectRatio(image.naturalWidth / image.naturalHeight);
+    }
   }
 
   if (hasError) {
@@ -111,10 +142,14 @@ export function VideoPlayer({ src, poster, fill = false }) {
         onClick={togglePlay}
         onDurationChange={handleDurationChange}
         onError={() => setHasError(true)}
+        onLoadedMetadata={handleLoadedMetadata}
         onPause={handlePause}
         onPlay={handlePlay}
+        onPlaying={() => setIsBuffering(false)}
+        onProgress={handleProgress}
         onTimeUpdate={handleTimeUpdate}
         onVolumeChange={handleVolumeChange}
+        onWaiting={() => setIsBuffering(true)}
         playsInline
         preload={hasPoster ? "none" : "metadata"}
         ref={videoRef}
@@ -126,8 +161,15 @@ export function VideoPlayer({ src, poster, fill = false }) {
           hasEnded={status === "ended"}
           onPlay={togglePlay}
           onPosterError={() => setPosterFailed(true)}
+          onPosterLoad={handlePosterLoad}
           poster={hasPoster ? poster : null}
         />
+      )}
+
+      {isBuffering && isPlaying && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+          <Loader2 aria-hidden="true" className="size-10 animate-spin text-white drop-shadow-lg" />
+        </div>
       )}
 
       {!showCover && (
@@ -140,6 +182,7 @@ export function VideoPlayer({ src, poster, fill = false }) {
         >
           <VideoTimeline
             aspectRatio={aspectRatio}
+            buffered={buffered}
             currentTime={currentTime}
             duration={duration}
             onSeek={seek}
