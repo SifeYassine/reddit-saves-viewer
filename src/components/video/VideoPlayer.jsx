@@ -6,7 +6,11 @@ import { VideoControls } from "@/components/video/VideoControls";
 import { cn } from "@/lib/utils";
 
 const SPEEDS = [1, 1.25, 1.5, 2];
+const HIDE_CONTROLS_DELAY = 2500;
 const DEFAULT_ASPECT_RATIO = 16 / 9;
+// Seconds skipped by the left and right keys, and volume changed by the up and down keys
+const SEEK_STEP = 5;
+const VOLUME_STEP = 0.1;
 
 // A video with custom controls. It starts muted.
 // `fill` makes the player take its parent's shape, for slides in a carousel, instead of the video's own.
@@ -17,6 +21,7 @@ const DEFAULT_ASPECT_RATIO = 16 / 9;
 export function VideoPlayer({ src, poster, fill = false }) {
   const playerRef = useRef(null);
   const videoRef = useRef(null);
+  const hideTimerRef = useRef(null);
 
   // "ready" before the first play, then "playing", "paused", or "ended"
   const [status, setStatus] = useState("ready");
@@ -24,6 +29,7 @@ export function VideoPlayer({ src, poster, fill = false }) {
   const [hasError, setHasError] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isControlsVisible, setIsControlsVisible] = useState(true);
   const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -39,6 +45,19 @@ export function VideoPlayer({ src, poster, fill = false }) {
   const hasPoster = Boolean(poster) && !posterFailed;
 
   // ---- Controls: they act on the video ----
+
+  // Show the controls, then hide them again after a while if the video is playing
+  function showControls() {
+    setIsControlsVisible(true);
+    clearTimeout(hideTimerRef.current);
+
+    hideTimerRef.current = setTimeout(() => {
+      // The video may be gone by then, replaced by the error message
+      if (videoRef.current && !videoRef.current.paused) {
+        setIsControlsVisible(false);
+      }
+    }, HIDE_CONTROLS_DELAY);
+  }
 
   function togglePlay() {
     const video = videoRef.current;
@@ -82,19 +101,72 @@ export function VideoPlayer({ src, poster, fill = false }) {
     setSpeed(nextSpeed);
   }
 
+  // ---- Keyboard and mouse ----
+
+  function handleKeyDown(event) {
+    const video = videoRef.current;
+    // Volume steps are rounded so they land on clean values like 0.7
+    const louder = Math.min(1, Math.round((video.volume + VOLUME_STEP) * 10) / 10);
+    const quieter = Math.max(0, Math.round((video.volume - VOLUME_STEP) * 10) / 10);
+
+    switch (event.key) {
+      case " ":
+      case "k":
+        togglePlay();
+        break;
+      case "m":
+        toggleMute();
+        break;
+      case "f":
+        toggleFullscreen();
+        break;
+      case "ArrowLeft":
+        seek(Math.max(0, video.currentTime - SEEK_STEP));
+        break;
+      case "ArrowRight":
+        seek(Math.min(video.duration || 0, video.currentTime + SEEK_STEP));
+        break;
+      case "ArrowUp":
+        changeVolume(louder);
+        break;
+      case "ArrowDown":
+        changeVolume(quieter);
+        break;
+      default:
+        // Any other key keeps its usual behavior
+        return;
+    }
+
+    // Keep the key from also scrolling the page or moving a surrounding carousel
+    event.preventDefault();
+    event.stopPropagation();
+    showControls();
+  }
+
+  function handleMouseLeave() {
+    if (isPlaying) {
+      clearTimeout(hideTimerRef.current);
+      setIsControlsVisible(false);
+    }
+  }
+
   // ---- Video events: they update what the controls show ----
 
   function handlePlay() {
     setStatus("playing");
+    showControls();
   }
 
   function handlePause() {
     setStatus("paused");
+    setIsControlsVisible(true);
+    clearTimeout(hideTimerRef.current);
   }
 
   // Fires after pause when the video reaches its end
   function handleEnded() {
     setStatus("ended");
+    setIsControlsVisible(true);
   }
 
   function handleLoadedMetadata(event) {
@@ -148,6 +220,7 @@ export function VideoPlayer({ src, poster, fill = false }) {
 
     return () => {
       document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      clearTimeout(hideTimerRef.current);
     };
   }, []);
 
@@ -169,9 +242,13 @@ export function VideoPlayer({ src, poster, fill = false }) {
         "group/player relative w-full overflow-hidden bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white",
         !isFullscreen && (fill ? "h-full" : "max-h-[75vh] rounded-xl"),
       )}
+      onKeyDown={handleKeyDown}
+      onMouseLeave={handleMouseLeave}
+      onMouseMove={showControls}
       ref={playerRef}
       role="region"
       style={isFullscreen || fill ? undefined : { aspectRatio }}
+      tabIndex={0}
     >
       <video
         className="absolute inset-0 h-full w-full object-contain"
@@ -216,6 +293,7 @@ export function VideoPlayer({ src, poster, fill = false }) {
         <div
           className={cn(
             "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/35 via-black/10 to-transparent px-3 pb-2.5 pt-14 transition-opacity duration-200",
+            isControlsVisible ? "opacity-100" : "pointer-events-none opacity-0",
           )}
           data-video-controls
         >
