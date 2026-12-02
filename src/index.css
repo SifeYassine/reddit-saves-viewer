@@ -69,14 +69,6 @@
 }
 
 @layer utilities {
-  .masonry {
-    column-gap: 1.5rem;
-    column-fill: balance;
-  }
-  .masonry-item {
-    break-inside: avoid;
-    margin-bottom: 1.5rem;
-  }
   ::-webkit-scrollbar {
     width: 10px;
   }
