@@ -1,189 +1,190 @@
-import { useState, useEffect } from "react";
-import { SearchBar } from "@/components/SearchBar";
-import { SubredditFilter } from "@/components/SubredditFilter";
-import { PostCard } from "@/components/PostCard";
-import { Pagination } from "@/components/Pagination";
-import { LoadingSkeleton } from "@/components/LoadingSkeleton";
-import { useRedditData } from "@/hooks/useRedditData";
+import { useState, useEffect, useRef } from "react";
+import { Header } from "@/components/Header";
+import { ColumnsSlider } from "@/components/ColumnsSlider";
+import { PostCard } from "@/components/post/PostCard";
+import { PostFeed } from "@/components/feed/PostFeed";
+import { LoadingSkeleton } from "@/components/feed/LoadingSkeleton";
+import { EmptyPage } from "@/components/feed/EmptyPage";
+import { Pagination } from "@/components/feed/Pagination";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/api";
-import { Trash2, BookOpen, Filter } from "lucide-react";
+import { fetchPostList, fetchPosts } from "@/lib/api";
+import { countSubreddits, filterRows } from "@/lib/filters";
+import { MIN_COLUMNS, POSTS_PER_PAGE } from "@/config";
 
 export default function App() {
-  const {
-    posts,
-    isLoading,
-    isLoadingPosts,
-    error,
-    postsError,
-    reloadPosts,
-    searchQuery,
-    setSearchQuery,
-    selectedSubreddits,
-    setSelectedSubreddits,
-    subreddits,
-    currentPage,
-    setCurrentPage,
-    totalPages,
-    totalPosts,
-    allPostsCount,
-  } = useRedditData();
+  // Every saved post's url, title, subreddit, and author. Search and filters work on this list
+  const [allRows, setAllRows] = useState([]);
+  const [subreddits, setSubreddits] = useState([]);
+  const [listError, setListError] = useState(null);
 
-  const [cacheSize, setCacheSize] = useState(0);
-  const [showFilters, setShowFilters] = useState(true);
+  // What the user picked
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedSubreddits, setSelectedSubreddits] = useState([]);
+  const [currentPage, setCurrentPage] = useState(1);
 
-  // Calculate columns based on viewport
-  function getColumnCount() {
-    if (window.innerWidth >= 1536) return 4;
-    if (window.innerWidth >= 1280) return 3;
-    if (window.innerWidth >= 768) return 2;
-    return 1;
-  }
+  // The page on screen: the full data of its posts
+  const [posts, setPosts] = useState([]);
+  const [matchCount, setMatchCount] = useState(0);
+  const [isLoading, setIsLoading] = useState(true);
+  const [pageError, setPageError] = useState(null);
 
-  const [columns, setColumns] = useState(getColumnCount());
+  // Remembered between visits
+  const [columns, setColumns] = useState(() => Number(localStorage.getItem("columns")) || MIN_COLUMNS);
 
-  // Get cache size from server and setup resize listener
-  useEffect(() => {
-    async function fetchCacheStats() {
-      try {
-        const response = await api.get("/api/cache-stats");
-        setCacheSize(response.data.cachedPosts);
-      } catch (error) {
-        console.error("Error fetching cache stats:", error);
-      }
+  // Counts page requests, so an older request that answers late is ignored
+  const lastPageRequest = useRef(0);
+
+  const totalPages = Math.ceil(matchCount / POSTS_PER_PAGE);
+
+  // Filter the saved posts, then fetch the full data of one page of the matches
+  async function showPage(rows, query, subredditNames, page) {
+    const matches = filterRows(rows, query, subredditNames);
+    const start = (page - 1) * POSTS_PER_PAGE;
+    const pageUrls = matches.slice(start, start + POSTS_PER_PAGE).map((row) => row.url);
+
+    lastPageRequest.current += 1;
+    const requestNumber = lastPageRequest.current;
+
+    setMatchCount(matches.length);
+    setCurrentPage(page);
+    setIsLoading(true);
+    setPageError(null);
+
+    let pagePosts = [];
+    let error = null;
+
+    try {
+      pagePosts = await fetchPosts(pageUrls);
+    } catch (err) {
+      console.error(err);
+      error = err.message;
     }
 
-    fetchCacheStats();
+    // A newer request started while this one ran, so it shows its own page instead
+    if (requestNumber !== lastPageRequest.current) {
+      return;
+    }
 
-    const handleResize = () => setColumns(getColumnCount());
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
+    setPosts(pagePosts);
+    setPageError(error);
+    setIsLoading(false);
+  }
+
+  // Fetch the list of saved posts, then show the current page of it
+  async function loadPostList() {
+    setIsLoading(true);
+
+    let rows;
+
+    try {
+      rows = await fetchPostList();
+    } catch (err) {
+      console.error(err);
+      setListError(err.message);
+      return;
+    }
+
+    setAllRows(rows);
+    setSubreddits(countSubreddits(rows));
+    await showPage(rows, searchQuery, selectedSubreddits, currentPage);
+  }
+
+  // A new search or filter starts again from page 1
+  function handleSearchChange(query) {
+    setSearchQuery(query);
+    showPage(allRows, query, selectedSubreddits, 1);
+  }
+
+  function handleSubredditsChange(subredditNames) {
+    setSelectedSubreddits(subredditNames);
+    showPage(allRows, searchQuery, subredditNames, 1);
+  }
+
+  function handlePageChange(page) {
+    showPage(allRows, searchQuery, selectedSubreddits, page);
+  }
+
+  function handleColumnsChange(count) {
+    setColumns(count);
+    localStorage.setItem("columns", count);
+  }
+
+  // Show a post's new data, like recovered media, without reloading the page.
+  // A recheck can finish after the page changed, so update the posts on screen at that moment
+  function handlePostUpdated(updatedPost) {
+    setPosts((currentPosts) => currentPosts.map((post) => (post.url === updatedPost.url ? updatedPost : post)));
+  }
+
+  // Runs once, when the app opens
+  useEffect(() => {
+    loadPostList();
   }, []);
 
-  async function handleClearCache() {
-    if (confirm("Are you sure you want to clear all cached data?")) {
-      try {
-        await api.delete("/api/cache");
-        setCacheSize(0);
-        window.location.reload();
-      } catch (error) {
-        console.error("Error clearing cache:", error);
-        alert("Failed to clear cache");
-      }
-    }
-  }
-
-  let emptyTitle = "No posts found";
-  let emptyMessage = "Try adjusting your search or filters";
-
-  if (postsError) {
-    emptyTitle = "Couldn't load posts";
-    emptyMessage = "The server didn't respond. Check that it's running, then try again.";
-  } else if (totalPosts > 0) {
-    emptyTitle = "Nothing to show on this page";
-    emptyMessage = "These posts couldn't be read, but other pages may still work.";
-  }
-
-  if (error) {
+  if (listError) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-background">
-        <div className="text-center space-y-4">
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <div className="space-y-4 text-center">
           <h1 className="text-3xl font-bold text-destructive">Error</h1>
-          <p className="text-muted-foreground">{error}</p>
+          <p className="text-muted-foreground">{listError}</p>
           <Button onClick={() => window.location.reload()}>Reload Page</Button>
         </div>
       </div>
     );
   }
 
+  // The first load shows placeholder cards. Later loads keep the old page on screen until the new one arrives
+  const isFirstLoad = isLoading && posts.length === 0;
+  let feed;
+
+  if (isFirstLoad) {
+    const placeholders = [];
+
+    for (let index = 0; index < POSTS_PER_PAGE; index += 1) {
+      placeholders.push(<LoadingSkeleton index={index} key={index} />);
+    }
+
+    feed = <PostFeed columns={columns}>{placeholders}</PostFeed>;
+  } else if (posts.length > 0) {
+    feed = (
+      <PostFeed columns={columns}>
+        {posts.map((post) => (
+          <PostCard key={post.url} onPostDeleted={loadPostList} onPostUpdated={handlePostUpdated} post={post} />
+        ))}
+      </PostFeed>
+    );
+  } else {
+    feed = <EmptyPage error={pageError} hasMatches={matchCount > 0} onRetry={() => handlePageChange(currentPage)} />;
+  }
+
   return (
     <div className="min-h-screen bg-background">
-      {/* Header */}
-      <header className="bg-background border-b border-border">
-        <div className="container mx-auto px-4 py-6">
-          <div className="flex flex-col gap-6">
-            {/* Title and Stats */}
-            <div className="flex items-center justify-between flex-wrap gap-4">
-              <div>
-                <h1 className="text-4xl md:text-5xl font-bold text-foreground tracking-tight">Reddit Saves</h1>
-                <p className="text-muted-foreground mt-1 flex items-center gap-2 text-sm">
-                  <BookOpen size={16} />
-                  {isLoading ? (
-                    "Loading..."
-                  ) : (
-                    <>
-                      {totalPosts.toLocaleString()} of {allPostsCount.toLocaleString()} posts
-                      {selectedSubreddits.length > 0 &&
-                        ` • Filtered by ${selectedSubreddits.length} subreddit${selectedSubreddits.length > 1 ? "s" : ""}`}
-                      {searchQuery && ` • Searching for "${searchQuery}"`}
-                    </>
-                  )}
-                </p>
-              </div>
+      <Header
+        isLoading={isLoading}
+        matchCount={matchCount}
+        onPostsAdded={loadPostList}
+        onSearchChange={handleSearchChange}
+        onSubredditsChange={handleSubredditsChange}
+        searchQuery={searchQuery}
+        selectedSubreddits={selectedSubreddits}
+        subreddits={subreddits}
+        totalCount={allRows.length}
+      />
 
-              <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => setShowFilters(!showFilters)} className="gap-2">
-                  <Filter size={16} />
-                  {showFilters ? "Hide" : "Show"} Filters
-                </Button>
-                {cacheSize > 0 && (
-                  <Button variant="outline" size="sm" onClick={handleClearCache} className="gap-2">
-                    <Trash2 size={16} />
-                    Clear Cache ({cacheSize})
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            {/* Search and Filters */}
-            {showFilters && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start animate-fade-in">
-                <SearchBar value={searchQuery} onChange={setSearchQuery} placeholder="Search by title..." />
-                <SubredditFilter
-                  subreddits={subreddits}
-                  selectedSubreddits={selectedSubreddits}
-                  onChange={setSelectedSubreddits}
-                />
-              </div>
-            )}
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content */}
       <main className="container mx-auto px-4 py-8">
-        {isLoading && !posts.length ? (
-          <div className="masonry" style={{ columnCount: columns }}>
-            <LoadingSkeleton count={20} />
-          </div>
-        ) : (
-          <>
-            {posts.length === 0 ? (
-              <div className="text-center py-20">
-                <h2 className="text-2xl font-semibold text-muted-foreground">{emptyTitle}</h2>
-                <p className="text-muted-foreground mt-2">{emptyMessage}</p>
-                {postsError && (
-                  <Button variant="outline" className="mt-6" onClick={reloadPosts}>
-                    Try again
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <div className="masonry" style={{ columnCount: columns }}>
-                {posts.map((post) => (
-                  <PostCard key={post.url} post={post} />
-                ))}
-              </div>
-            )}
+        <div className="mb-6 flex justify-end">
+          <ColumnsSlider columns={columns} onColumnsChange={handleColumnsChange} />
+        </div>
 
-            {/* Pagination stays available, so an empty page never traps you */}
-            <Pagination
-              currentPage={currentPage}
-              totalPages={totalPages}
-              onPageChange={setCurrentPage}
-              isLoading={isLoadingPosts}
-            />
-          </>
+        {feed}
+
+        {/* Pagination stays available, so an empty page never traps you */}
+        {!isFirstLoad && (
+          <Pagination
+            currentPage={currentPage}
+            isLoading={isLoading}
+            onPageChange={handlePageChange}
+            totalPages={totalPages}
+          />
         )}
       </main>
     </div>
